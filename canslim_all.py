@@ -516,15 +516,24 @@ def find_pivot(d):
     """ブレイク水準を決める。戻り値は (水準, ブレイク日の位置)。
     水準は「ブレイク日より前のBASE_DAYS営業日の高値」。ブレイク後も水準は動かさない（上に逃がさない）。
     ブレイクとは、終値がその水準を上回ったこと。直近BREAK_LOOKBACK営業日以内で、
-    その後も終値が水準を上回り続けている一番古いブレイク日を使う。なければ今日を除く直前の高値。"""
+    その後も終値が水準を上回り続け、今の株価がまだ水準の+CHASE_MAX以内（追いかけ上限の中）にある
+    一番古いブレイク日を使う。水準から+CHASE_MAXを超えて離れたブレイクは、次のベースの水準に切り替える。
+    どのブレイクも+CHASE_MAXを超えて離れている場合は、一番古いブレイクの水準を使う（「上がりすぎ」になる）。
+    ブレイクがなければ今日を除く直前の高値。"""
     n = len(d)
+    px = float(d["c"].iloc[-1])
+    held = []
     for k in range(BREAK_LOOKBACK, -1, -1):          # k=0は今日。古い日から順に調べる
         idx = n - 1 - k
         if idx < BASE_DAYS:
             continue
         p = float(d["h"].iloc[idx - BASE_DAYS:idx].max())
         if bool((d["c"].iloc[idx:] > p).all()):
-            return p, idx
+            held.append((p, idx))
+            if px <= p * (1 + CHASE_MAX):
+                return p, idx
+    if held:
+        return held[0]
     idx = n - 1
     return float(d["h"].iloc[idx - BASE_DAYS:idx].max()), idx
 
@@ -823,7 +832,7 @@ def write_sheet(ws, rows, m_ok, m_text, n_close, n_sma, n_up, n_lo, vix_now, vix
         f"株価{MIN_PRICE:.0f}ドル以上、50日平均の売買代金{MIN_DOLLAR_VOL / 1e6:.0f}百万ドル以上、52週高値の{S1_NEAR * 100:.0f}%以上、RSが全体の上位{100 - RS_PCT}%でNASDAQ100より強い銘柄。",
         "手順2: 通過した銘柄（最大" + f"{MAX_STAGE2}" + "）だけ決算（C・A）を取得してCAN SLIMを判定。ダッシュボードの銘柄と監視銘柄は足切りに関係なく必ず判定します。",
         f"RS順位は、流動性のある全銘柄（{pool_n}銘柄）の中での順位です。上場から約1年未満の銘柄はRSを計算できないため対象外です。",
-        f"ブレイク水準: ブレイク日より前の{BASE_DAYS}営業日の高値（ブレイク後も動かしません。直近{BREAK_LOOKBACK}営業日以内にブレイクして、終値が水準の上を保っていればその水準、なければ今日を除く直前の高値）。買い指値は水準の+{ENTRY_OFFSET * 100:.1f}%。追いかけ上限は水準の+{CHASE_MAX * 100:.0f}%（これを超えたら「上がりすぎ」）。",
+        f"ブレイク水準: ブレイク日より前の{BASE_DAYS}営業日の高値（ブレイク後も動かしません。直近{BREAK_LOOKBACK}営業日以内にブレイクして、終値が水準の上を保ち、株価が水準の+{CHASE_MAX * 100:.0f}%以内ならその水準。水準から+{CHASE_MAX * 100:.0f}%を超えて離れたブレイクは、次のベースの水準に切り替えます。なければ今日を除く直前の高値）。買い指値は水準の+{ENTRY_OFFSET * 100:.1f}%。追いかけ上限は水準の+{CHASE_MAX * 100:.0f}%（これを超えたら「上がりすぎ」）。",
         f"損切り: 直近{SWING_DAYS}営業日の安値のすぐ下（水平サポート）。ただし買い指値から-{MAX_STOP * 100:.0f}%を超えて遠い場合は-{MAX_STOP * 100:.0f}%。移動平均線は使っていません。",
         f"株数の目安: 1銘柄の許容損失 {RISK_USD} ドル ÷（買い指値−損切り）。許容損失はスクリプト冒頭のRISK_USDで変更できます。",
         f"状態: ブレイク水準の{NEAR_PIVOT * 100:.0f}%以上で「ブレイク直前」。水準を上抜けた日の出来高が50日平均の{VOL_BREAK}倍以上なら「出来高OK」。",
