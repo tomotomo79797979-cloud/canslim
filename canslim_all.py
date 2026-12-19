@@ -63,6 +63,7 @@ FUND_VERSION = 3                   # 決算データの形式が変わったら�
 
 # --- ベース・指値・損切り（水平ラインだけを使う） ---
 BASE_DAYS = 60                     # ベースの期間（営業日）
+BREAK_LOOKBACK = 10                # ブレイク後、この営業日数以内なら「ブレイク日」を探して水準を固定する
 NEAR_PIVOT = 0.97                  # ブレイク水準の97%以上なら「ブレイク直前」
 ENTRY_OFFSET = 0.001               # 買い指値＝ブレイク水準の+0.1%
 CHASE_MAX = 0.05                   # ブレイク水準から+5%を超えたら追わない
@@ -511,6 +512,23 @@ def calc_rsi(c, n=14):
     return float(100 - 100 / (1 + up.iloc[-1] / dn.iloc[-1]))
 
 
+def find_pivot(d):
+    """ブレイク水準を決める。戻り値は (水準, ブレイク日の位置)。
+    水準は「ブレイク日より前のBASE_DAYS営業日の高値」。ブレイク後も水準は動かさない（上に逃がさない）。
+    ブレイクとは、終値がその水準を上回ったこと。直近BREAK_LOOKBACK営業日以内で、
+    その後も終値が水準を上回り続けている一番古いブレイク日を使う。なければ今日を除く直前の高値。"""
+    n = len(d)
+    for k in range(BREAK_LOOKBACK, -1, -1):          # k=0は今日。古い日から順に調べる
+        idx = n - 1 - k
+        if idx < BASE_DAYS:
+            continue
+        p = float(d["h"].iloc[idx - BASE_DAYS:idx].max())
+        if bool((d["c"].iloc[idx:] > p).all()):
+            return p, idx
+    idx = n - 1
+    return float(d["h"].iloc[idx - BASE_DAYS:idx].max()), idx
+
+
 def analyze_price(d):
     """d: 列 h,l,c,v の日足（欠損なし）。出来高・ベース・指値・損切りを計算。"""
     px = float(d["c"].iloc[-1])
@@ -523,15 +541,18 @@ def analyze_price(d):
     vratio = float(d51["v"].iloc[-1] / avg50) if len(d51) > 10 and avg50 > 0 else None
 
     prev = d.iloc[:-1]
-    win = prev.tail(BASE_DAYS)
-    pivot = float(win["h"].max())
+    pivot, bi = find_pivot(d)                        # bi＝ブレイク日（ブレイク前なら今日）の位置
+    win = d.iloc[bi - BASE_DAYS:bi]                  # ブレイク日より前のベース
     base_low = float(win["l"].min())
     depth = 1 - base_low / pivot if pivot > 0 else None
     rng_all = pivot - base_low
-    last10 = prev.tail(10)
+    last10 = d.iloc[bi - 10:bi]
     tight_ratio = float((last10["h"].max() - last10["l"].min()) / rng_all) if rng_all > 0 else None
     tight = tight_ratio is not None and tight_ratio <= TIGHT_RATIO
     base_ok = depth is not None and depth <= MAX_DEPTH
+    # ブレイク日の出来高（直前50日平均比）。ブレイク日が今日なら今日の出来高
+    avg_b = d["v"].iloc[max(0, bi - 50):bi].mean() if bi >= 10 else None
+    vratio_b = float(d["v"].iloc[bi] / avg_b) if avg_b and avg_b > 0 else None
 
     entry = round(pivot * (1 + ENTRY_OFFSET), 2)
     chase = round(pivot * (1 + CHASE_MAX), 2)
@@ -544,7 +565,7 @@ def analyze_price(d):
     if px > chase:
         status = "上がりすぎ"
     elif px > pivot:
-        status = "ブレイク（出来高OK）" if (vratio is not None and vratio >= VOL_BREAK) else "ブレイク（出来高不足）"
+        status = "ブレイク（出来高OK）" if (vratio_b is not None and vratio_b >= VOL_BREAK) else "ブレイク（出来高不足）"
     elif px >= pivot * NEAR_PIVOT:
         status = "ブレイク直前"
     else:
@@ -552,7 +573,7 @@ def analyze_price(d):
     cmf = calc_cmf(d)
     rsi = calc_rsi(d["c"]) if len(d) > 30 else None
     dvol = float((d["c"] * d["v"]).tail(50).mean())
-    return dict(px=px, near=px / h52, ud=ud, vratio=vratio, pivot=pivot, to_pivot=pivot / px - 1, depth=depth,
+    return dict(px=px, near=px / h52, ud=ud, vratio=vratio, vratio_b=vratio_b, pivot=pivot, to_pivot=pivot / px - 1, depth=depth,
                 tight=tight, base_ok=base_ok, entry=entry, chase=chase, stop=stop, loss=loss, shares=shares,
                 status=status, cmf=cmf, rsi=rsi, dvol=dvol)
 
@@ -802,7 +823,7 @@ def write_sheet(ws, rows, m_ok, m_text, n_close, n_sma, n_up, n_lo, vix_now, vix
         f"株価{MIN_PRICE:.0f}ドル以上、50日平均の売買代金{MIN_DOLLAR_VOL / 1e6:.0f}百万ドル以上、52週高値の{S1_NEAR * 100:.0f}%以上、RSが全体の上位{100 - RS_PCT}%でNASDAQ100より強い銘柄。",
         "手順2: 通過した銘柄（最大" + f"{MAX_STAGE2}" + "）だけ決算（C・A）を取得してCAN SLIMを判定。ダッシュボードの銘柄と監視銘柄は足切りに関係なく必ず判定します。",
         f"RS順位は、流動性のある全銘柄（{pool_n}銘柄）の中での順位です。上場から約1年未満の銘柄はRSを計算できないため対象外です。",
-        f"ブレイク水準: 直前{BASE_DAYS}営業日（今日を除く）の高値。買い指値は水準の+{ENTRY_OFFSET * 100:.1f}%。追いかけ上限は水準の+{CHASE_MAX * 100:.0f}%（これを超えたら「上がりすぎ」）。",
+        f"ブレイク水準: ブレイク日より前の{BASE_DAYS}営業日の高値（ブレイク後も動かしません。直近{BREAK_LOOKBACK}営業日以内にブレイクして、終値が水準の上を保っていればその水準、なければ今日を除く直前の高値）。買い指値は水準の+{ENTRY_OFFSET * 100:.1f}%。追いかけ上限は水準の+{CHASE_MAX * 100:.0f}%（これを超えたら「上がりすぎ」）。",
         f"損切り: 直近{SWING_DAYS}営業日の安値のすぐ下（水平サポート）。ただし買い指値から-{MAX_STOP * 100:.0f}%を超えて遠い場合は-{MAX_STOP * 100:.0f}%。移動平均線は使っていません。",
         f"株数の目安: 1銘柄の許容損失 {RISK_USD} ドル ÷（買い指値−損切り）。許容損失はスクリプト冒頭のRISK_USDで変更できます。",
         f"状態: ブレイク水準の{NEAR_PIVOT * 100:.0f}%以上で「ブレイク直前」。水準を上抜けた日の出来高が50日平均の{VOL_BREAK}倍以上なら「出来高OK」。",
